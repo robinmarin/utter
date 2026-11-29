@@ -1,32 +1,27 @@
-// utter: record, transcribe and clean up speech, all on-device.
-// Usage: utter            record from the mic until Enter
-//        utter file.wav   transcribe an existing file
+// utter: hold a key, speak, release; the cleaned-up text is pasted into the focused app.
+// Everything runs on-device (Apple SpeechTranscriber + Foundation Models).
+// Usage: utter            menu-bar app (normally launched as Utter.app)
+//        utter file.wav   transcribe a file and print the result
+import AppKit
 import AVFoundation
-import Foundation
 import FoundationModels
 import Speech
 
+// Right Option. Change to taste: 54 = Right Command, 61 = Right Option, 62 = Right Control.
+let hotkey: UInt16 = 61
+let minHold = 0.3 // seconds; shorter presses are treated as accidental
+
 func log(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
-func record() throws -> URL {
-    let url = FileManager.default.temporaryDirectory.appending(path: "utter-\(getpid()).wav")
-    let settings: [String: Any] = [
-        AVFormatIDKey: kAudioFormatLinearPCM,
-        AVSampleRateKey: 16_000,
-        AVNumberOfChannelsKey: 1,
-        AVLinearPCMBitDepthKey: 16,
-    ]
-    let recorder = try AVAudioRecorder(url: url, settings: settings)
-    guard recorder.record() else { throw NSError(domain: "utter", code: 1, userInfo: [NSLocalizedDescriptionKey: "could not start recording (microphone permission?)"]) }
-    log("Recording. Press Enter to stop.")
-    _ = readLine()
-    recorder.stop()
-    return url
+struct UtterError: LocalizedError {
+    let errorDescription: String?
+    init(_ s: String) { errorDescription = s }
 }
 
+@MainActor
 func transcribe(_ url: URL) async throws -> String {
     guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) else {
-        throw NSError(domain: "utter", code: 2, userInfo: [NSLocalizedDescriptionKey: "no on-device speech model for \(Locale.current.identifier)"])
+        throw UtterError("no on-device speech model for \(Locale.current.identifier)")
     }
     let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
     if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
@@ -44,31 +39,145 @@ func transcribe(_ url: URL) async throws -> String {
     return try await text.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func clean(_ raw: String) async throws -> String {
-    // ponytail: short utterances skip the model; nothing to fix and it saves ~1s
-    if raw.split(separator: " ").count < 4 { return raw }
-    guard case .available = SystemLanguageModel.default.availability else {
-        log("Apple Intelligence unavailable; returning raw transcript.")
-        return raw
-    }
-    let session = LanguageModelSession(instructions: """
+@MainActor
+func makeSession() -> LanguageModelSession? {
+    guard case .available = SystemLanguageModel.default.availability else { return nil }
+    return LanguageModelSession(instructions: """
         You clean up dictated text. Remove filler words (um, uh, like, you know), \
         remove accidental repeated words, fix punctuation and capitalization, and apply \
         spoken self-corrections ("Monday, no wait, Tuesday" becomes "Tuesday"). \
         Keep the speaker's own words. Do not rephrase, summarize, answer questions, \
         or add anything. Output only the cleaned text.
         """)
+}
+
+@MainActor
+func clean(_ raw: String, _ session: LanguageModelSession?) async throws -> String {
+    // ponytail: short utterances skip the model; nothing to fix and it saves ~1s
+    guard let session, raw.split(separator: " ").count >= 4 else { return raw }
     return try await session.respond(to: raw).content.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-do {
-    let args = CommandLine.arguments.dropFirst()
-    let url = try args.first.map { URL(filePath: $0) } ?? record()
-    let raw = try await transcribe(url)
-    if args.isEmpty { try? FileManager.default.removeItem(at: url) }
-    log("raw: \(raw)")
-    print(try await clean(raw))
-} catch {
-    log("error: \(error.localizedDescription)")
-    exit(1)
+@MainActor
+func paste(_ text: String) {
+    let pb = NSPasteboard.general
+    let saved = (pb.pasteboardItems ?? []).map { item in
+        item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
+    }
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    let src = CGEventSource(stateID: .combinedSessionState)
+    for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: down) // 9 = V
+        e?.flags = .maskCommand
+        e?.post(tap: .cghidEventTap)
+    }
+    // ponytail: fixed delay before restoring the clipboard; an app that reads the paste later than this gets the old contents
+    Task {
+        try? await Task.sleep(for: .milliseconds(500))
+        pb.clearContents()
+        pb.writeObjects(saved.map { pairs in
+            let item = NSPasteboardItem()
+            for (t, d) in pairs { item.setData(d, forType: t) }
+            return item
+        })
+    }
 }
+
+@MainActor
+final class Controller {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    var recorder: AVAudioRecorder?
+    var session: LanguageModelSession?
+    var started = Date()
+    var busy = false
+
+    init() {
+        setIcon("mic")
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Hold Right Option to dictate", action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Utter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+
+        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) {
+            log("Grant Accessibility to Utter in System Settings, then relaunch it.")
+        }
+        NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] e in
+            let (code, down) = (e.keyCode, e.modifierFlags.contains(.option))
+            MainActor.assumeIsolated {
+                guard code == hotkey else { return }
+                down ? self?.start() : self?.stop()
+            }
+        }
+    }
+
+    func setIcon(_ symbol: String) {
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Utter")
+    }
+
+    func start() {
+        guard recorder == nil, !busy else { return }
+        let url = FileManager.default.temporaryDirectory.appending(path: "utter-\(getpid()).wav")
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+        ]
+        guard let r = try? AVAudioRecorder(url: url, settings: settings), r.record() else {
+            log("could not start recording (microphone permission?)")
+            return
+        }
+        recorder = r
+        started = Date()
+        setIcon("mic.fill")
+        session = makeSession()
+        session?.prewarm() // load the model while the user is still talking
+    }
+
+    func stop() {
+        guard let r = recorder else { return }
+        r.stop()
+        recorder = nil
+        let url = r.url
+        guard Date().timeIntervalSince(started) >= minHold else {
+            try? FileManager.default.removeItem(at: url)
+            setIcon("mic")
+            return
+        }
+        busy = true
+        setIcon("ellipsis")
+        Task {
+            do {
+                let raw = try await transcribe(url)
+                log("raw: \(raw)")
+                let text = try await clean(raw, session)
+                if !text.isEmpty { paste(text) }
+            } catch {
+                log("error: \(error.localizedDescription)")
+            }
+            try? FileManager.default.removeItem(at: url)
+            busy = false
+            setIcon("mic")
+        }
+    }
+}
+
+if let path = CommandLine.arguments.dropFirst().first {
+    do {
+        let raw = try await transcribe(URL(filePath: path))
+        log("raw: \(raw)")
+        print(try await clean(raw, makeSession()))
+        exit(0)
+    } catch {
+        log("error: \(error.localizedDescription)")
+        exit(1)
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let controller = Controller()
+app.run()
