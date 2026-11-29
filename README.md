@@ -1,3 +1,5 @@
+<p align="center"><img src="otter.svg" width="200" alt="A sea otter floating on its back"></p>
+
 # Utter
 
 Hold a key, talk, let go. Utter transcribes what you said, tidies it up and pastes it into whatever app you're typing in. Speech recognition and cleanup both run on your Mac, so nothing you say leaves it.
