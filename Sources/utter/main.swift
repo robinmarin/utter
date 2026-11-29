@@ -86,7 +86,7 @@ func paste(_ text: String) {
 
 @MainActor
 final class Controller {
-    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var recorder: AVAudioRecorder?
     var session: LanguageModelSession?
     var started = Date()
