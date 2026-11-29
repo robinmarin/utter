@@ -95,17 +95,18 @@ final class Controller {
     var meter: Timer?
 
     init() {
-        setIcon("mic")
+        item.button?.image = otterIcon()
+        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        // Checked once: the hotkey monitor only works if this was granted before launch.
+        let trusted = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+
         let menu = NSMenu()
         menu.addItem(withTitle: "Hold Right Option to dictate", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: trusted ? "Accessibility: granted" : "Accessibility: missing (grant it, then relaunch)",
+                     action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Utter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
-
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) {
-            log("Grant Accessibility to Utter in System Settings, then relaunch it.")
-        }
         NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] e in
             let (code, down) = (e.keyCode, e.modifierFlags.contains(.option))
             MainActor.assumeIsolated {
@@ -115,9 +116,6 @@ final class Controller {
         }
     }
 
-    func setIcon(_ symbol: String) {
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Utter")
-    }
 
     func start() {
         guard recorder == nil, !busy else { return }
@@ -134,7 +132,6 @@ final class Controller {
         }
         recorder = r
         started = Date()
-        setIcon("mic.fill")
         island.state = .recording
         r.isMeteringEnabled = true
         meter = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
@@ -158,12 +155,10 @@ final class Controller {
         let url = r.url
         guard Date().timeIntervalSince(started) >= minHold else {
             try? FileManager.default.removeItem(at: url)
-            setIcon("mic")
             island.state = .idle
             return
         }
         busy = true
-        setIcon("ellipsis")
         island.state = .processing
         Task {
             do {
@@ -176,7 +171,6 @@ final class Controller {
             }
             try? FileManager.default.removeItem(at: url)
             busy = false
-            setIcon("mic")
             island.state = .idle
         }
     }
