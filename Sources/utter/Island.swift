@@ -4,7 +4,7 @@ import SwiftUI
 
 @MainActor @Observable
 final class Island {
-    enum State { case idle, recording, processing }
+    enum State { case idle, recording, processing, capturing }
     var state = State.idle
     var levels = [Float](repeating: 0, count: 16) // recent mic levels, 0...1, newest last
 
@@ -63,6 +63,11 @@ struct IslandView: View {
                 .transition(.opacity)
             } else if model.state == .processing {
                 ProgressView().controlSize(.small).transition(.opacity)
+            } else if model.state == .capturing {
+                Text("Press a key, combo or mouse button · Esc cancels")
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .transition(.opacity)
             }
         }
         .padding(.top, n.height)

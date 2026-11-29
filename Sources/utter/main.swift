@@ -7,9 +7,9 @@ import AVFoundation
 import FoundationModels
 import Speech
 
-// Right Option. Change to taste: 54 = Right Command, 61 = Right Option, 62 = Right Control.
-let hotkey: UInt16 = 61
-let minHold = 0.3 // seconds; shorter presses are treated as accidental
+// Holding the shortcut at least this long means hold-to-talk; a shorter tap starts
+// recording and a second tap stops it.
+let minHold = 0.3 // seconds
 
 func log(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
@@ -85,7 +85,7 @@ func paste(_ text: String) {
 }
 
 @MainActor
-final class Controller {
+final class Controller: NSObject {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var recorder: AVAudioRecorder?
     var session: LanguageModelSession?
@@ -93,29 +93,138 @@ final class Controller {
     var busy = false
     let island = Island()
     var meter: Timer?
+    var shortcut = Shortcut.load()
+    var held = false    // the shortcut is physically down
+    var toggled = false // recording was started with a tap and runs until the next tap
+    var capturing = false
+    var captureMod: Int?
+    let hintItem = NSMenuItem()
 
-    init() {
+    override init() {
+        super.init()
         item.button?.image = otterIcon()
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        // Checked once: the hotkey monitor only works if this was granted before launch.
+        // Checked once: the shortcut monitor only works if this was granted before launch.
         let trusted = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
 
         let menu = NSMenu()
-        menu.addItem(withTitle: "Hold Right Option to dictate", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "About Utter", action: #selector(about), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        hintItem.title = hint()
+        menu.addItem(hintItem)
+        menu.addItem(withTitle: "Change Shortcut…", action: #selector(changeShortcut), keyEquivalent: "").target = self
         menu.addItem(withTitle: trusted ? "Accessibility: granted" : "Accessibility: missing (grant it, then relaunch)",
                      action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Utter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
-        NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] e in
-            let (code, down) = (e.keyCode, e.modifierFlags.contains(.option))
-            MainActor.assumeIsolated {
-                guard code == hotkey else { return }
-                down ? self?.start() : self?.stop()
-            }
+
+        let events: NSEvent.EventTypeMask = [.flagsChanged, .keyDown, .keyUp, .otherMouseDown, .otherMouseUp]
+        NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] e in
+            let ev = KeyEvent(e)
+            MainActor.assumeIsolated { self?.handle(ev) }
+        }
+        // Global monitors miss events while Utter itself is in front (About window open).
+        NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] e in
+            let ev = KeyEvent(e)
+            MainActor.assumeIsolated { self?.handle(ev) }
+            return e
         }
     }
 
+    func hint() -> String { "Hold \(shortcut.label) to talk, or tap it to start and stop" }
+
+    func handle(_ e: KeyEvent) {
+        if capturing { return capture(e) }
+        let s = shortcut
+        switch (s.kind, e.type) {
+        case (.modifier, .flagsChanged) where e.code == s.code:
+            e.flagSet.contains(modifierKeys[s.code]?.flag ?? []) ? down() : up()
+        case (.modifier, .keyDown) where held:
+            cancel() // the modifier was part of a combo like ⌥E, not dictation
+        case (.key, .keyDown) where e.code == s.code && e.mods == s.mods && !e.isRepeat:
+            down()
+        case (.key, .keyUp) where e.code == s.code,
+             (.mouse, .otherMouseUp) where e.code == s.code:
+            up()
+        case (.mouse, .otherMouseDown) where e.code == s.code:
+            down()
+        default:
+            break
+        }
+    }
+
+    func down() {
+        guard !held else { return }
+        held = true
+        if recorder != nil { return stop() } // second tap ends a tapped recording
+        start()
+    }
+
+    func up() {
+        guard held else { return }
+        held = false
+        guard recorder != nil, !toggled else { return }
+        if Date().timeIntervalSince(started) < minHold { toggled = true } else { stop() }
+    }
+
+    func cancel() {
+        held = false
+        if !toggled { stop(discard: true) }
+    }
+
+    @objc func changeShortcut() {
+        stop(discard: true) // in case a tapped recording is still running
+        capturing = true
+        captureMod = nil
+        held = false
+        island.state = .capturing
+    }
+
+    func capture(_ e: KeyEvent) {
+        switch e.type {
+        case .keyDown where e.code == 53 && e.mods == 0: // Esc
+            finishCapture(nil)
+        case .keyDown where e.mods != 0 || functionKeys[e.code] != nil:
+            finishCapture(Shortcut(kind: .key, code: e.code, mods: e.mods, label: comboLabel(e)))
+        case .keyDown:
+            captureMod = nil // a plain letter would take over normal typing; keep waiting
+        case .flagsChanged:
+            guard let m = modifierKeys[e.code] else { return }
+            if e.flagSet.contains(m.flag) {
+                captureMod = e.code
+            } else if captureMod == e.code { // pressed and released on its own
+                finishCapture(Shortcut(kind: .modifier, code: e.code, label: m.name))
+            }
+        case .otherMouseDown:
+            finishCapture(Shortcut(kind: .mouse, code: e.code, label: mouseLabel(e.code)))
+        default:
+            break
+        }
+    }
+
+    func finishCapture(_ s: Shortcut?) {
+        capturing = false
+        if let s {
+            shortcut = s
+            s.save()
+            hintItem.title = hint()
+        }
+        island.state = .idle
+    }
+
+    @objc func about() {
+        let credits = NSMutableAttributedString(
+            string: "Dictation that stays on your Mac. Speech recognition and cleanup run on-device with Apple's own models.\n\n",
+            attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor])
+        credits.append(NSAttributedString(string: "github.com/robinmarin/utter", attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .link: URL(string: "https://github.com/robinmarin/utter")!]))
+        let p = NSMutableParagraphStyle()
+        p.alignment = .center
+        credits.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: credits.length))
+        NSApp.activate() // accessory apps don't come to the front on their own
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationIcon: otterIcon(height: 64, tint: .labelColor), .credits: credits])
+    }
 
     func start() {
         guard recorder == nil, !busy else { return }
@@ -146,14 +255,15 @@ final class Controller {
         session?.prewarm() // load the model while the user is still talking
     }
 
-    func stop() {
+    func stop(discard: Bool = false) {
         guard let r = recorder else { return }
         r.stop()
         recorder = nil
+        toggled = false
         meter?.invalidate()
         island.levels = island.levels.map { _ in 0 }
         let url = r.url
-        guard Date().timeIntervalSince(started) >= minHold else {
+        guard !discard, Date().timeIntervalSince(started) >= minHold else {
             try? FileManager.default.removeItem(at: url)
             island.state = .idle
             return

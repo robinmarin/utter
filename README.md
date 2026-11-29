@@ -25,17 +25,19 @@ On first launch macOS asks for microphone access. Then turn on Utter under Syste
 
 ## Use
 
-Hold Right Option, speak, release. A black pill drops out of the notch while Utter listens and shows a spinner while it works. The text then lands wherever your cursor is. Taps shorter than 0.3 seconds are ignored.
+Hold Right Option, speak, release. A black pill drops out of the notch while Utter listens and shows a spinner while it works. The text then lands wherever your cursor is.
+
+You can also tap the shortcut once to start and tap it again to stop. That suits long dictation, and it's what mouse gestures in tools like Logi Options+ need, since they send a quick keystroke instead of a held one.
+
+To pick a different shortcut, click the otter in the menu bar and choose Change Shortcut. Then press a modifier key on its own, a combo like ⌃⌥Space, an F-key, or any mouse button besides left and right. Utter remembers it. The shortcut still reaches the app you're in, so choose one that does nothing else there. A mouse's back button would also make your browser go back.
 
 Utter pastes by putting the text on the clipboard and pressing ⌘V for you. It puts your previous clipboard back half a second later.
 
-To test without the hotkey, pass an audio file and the result is printed:
+To test without the shortcut, pass an audio file and the result is printed:
 
 ```sh
 Utter.app/Contents/MacOS/utter recording.wav
 ```
-
-The hotkey and the minimum hold time are constants at the top of `Sources/utter/main.swift`.
 
 ## How it works
 
