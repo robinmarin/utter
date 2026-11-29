@@ -91,6 +91,8 @@ final class Controller {
     var session: LanguageModelSession?
     var started = Date()
     var busy = false
+    let island = Island()
+    var meter: Timer?
 
     init() {
         setIcon("mic")
@@ -133,6 +135,16 @@ final class Controller {
         recorder = r
         started = Date()
         setIcon("mic.fill")
+        island.state = .recording
+        r.isMeteringEnabled = true
+        meter = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let r = self.recorder else { return }
+                r.updateMeters()
+                // averagePower is dB, about -50 (quiet room) to 0 (loud)
+                self.island.push(max(0, min(1, (r.averagePower(forChannel: 0) + 50) / 50)))
+            }
+        }
         session = makeSession()
         session?.prewarm() // load the model while the user is still talking
     }
@@ -141,14 +153,18 @@ final class Controller {
         guard let r = recorder else { return }
         r.stop()
         recorder = nil
+        meter?.invalidate()
+        island.levels = island.levels.map { _ in 0 }
         let url = r.url
         guard Date().timeIntervalSince(started) >= minHold else {
             try? FileManager.default.removeItem(at: url)
             setIcon("mic")
+            island.state = .idle
             return
         }
         busy = true
         setIcon("ellipsis")
+        island.state = .processing
         Task {
             do {
                 let raw = try await transcribe(url)
@@ -161,6 +177,7 @@ final class Controller {
             try? FileManager.default.removeItem(at: url)
             busy = false
             setIcon("mic")
+            island.state = .idle
         }
     }
 }
